@@ -5,9 +5,11 @@ segmentation. It combines language-induced semantic anchors with
 distribution-geometry feature alignment while keeping the source segmenter
 frozen during deployment.
 
-The work is currently under submission. The repository currently provides the
-OD/OC segmentation implementation.
-
+> **Status:** The manuscript is currently under peer review. This repository
+> currently provides the OD/OC segmentation implementation, and we plan to
+> release further updates, additional tasks/code, and pretrained weights after
+> the review process.
+> 
 ## Installation
 
 ```bash
