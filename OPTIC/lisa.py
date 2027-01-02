@@ -14,6 +14,7 @@ import json
 import math
 import time
 from collections import defaultdict
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -85,17 +86,24 @@ def build_loader(
 
 
 def _apply_bn(bn: nn.BatchNorm2d, x: Tensor, mix: float) -> Tensor:
-    """Apply frozen source BN or VPTTA's non-mutating source/target BN blend."""
+    """Apply frozen source BN or VPTTA's non-mutating per-image BN blend."""
     if mix <= 0.0:
         return bn(x)
     with torch.no_grad():
-        use_unbiased = (x.shape[0] * x.shape[2] * x.shape[3]) > 1
-        var, mu = torch.var_mean(x.detach(), dim=(0, 2, 3), unbiased=use_unbiased)
-        blended_mu = torch.lerp(bn.running_mean, mu, mix)
-        blended_var = torch.lerp(bn.running_var, var, mix)
-    return F.batch_norm(
-        x, blended_mu, blended_var, bn.weight, bn.bias, False, 0.0, bn.eps
-    )
+        x_det = x.detach().float()
+        use_unbiased = (x_det.shape[2] * x_det.shape[3]) > 1
+        var, mu = torch.var_mean(
+            x_det, dim=(2, 3), unbiased=use_unbiased, keepdim=True
+        )
+        src_mu = bn.running_mean.float().view(1, -1, 1, 1)
+        src_var = bn.running_var.float().view(1, -1, 1, 1)
+        blended_mu = torch.lerp(src_mu, mu, float(mix))
+        blended_var = torch.lerp(src_var, var, float(mix))
+        inv_std = torch.rsqrt(blended_var + bn.eps)
+    weight = bn.weight.float().view(1, -1, 1, 1)
+    bias = bn.bias.float().view(1, -1, 1, 1)
+    out = (x.float() - blended_mu) * (inv_std * weight) + bias
+    return out.to(dtype=x.dtype)
 
 
 def _run_res_block(
@@ -187,6 +195,42 @@ def vptta_bn_mix(step_index: int, warm_n: float) -> float:
     return float(1.0 / (1.0 + math.sqrt(step_index) / warm_n))
 
 
+@lru_cache(maxsize=32)
+def _fov_grid(
+    height: int, width: int, scale_step: int, device: torch.device, dtype: torch.dtype
+) -> tuple[Tensor, Tensor]:
+    scale = 1.25 ** (-scale_step)
+    theta = torch.tensor(
+        [[[scale, 0.0, 0.0], [0.0, scale, 0.0]]], device=device, dtype=dtype
+    )
+    grid = F.affine_grid(theta, (1, 1, height, width), align_corners=False)
+    valid_y = grid[..., 1].abs() <= (1.0 - 1.0 / max(height, 1))
+    valid_x = grid[..., 0].abs() <= (1.0 - 1.0 / max(width, 1))
+    return grid, (valid_y & valid_x).unsqueeze(1)
+
+
+def _warp_fov(x: Tensor, scale_step: int) -> Tensor:
+    if scale_step == 0:
+        return x
+    h, w = x.shape[-2:]
+    grid, _ = _fov_grid(h, w, scale_step, x.device, x.dtype)
+    return F.grid_sample(
+        x,
+        grid.expand(x.shape[0], -1, -1, -1),
+        mode="bilinear",
+        padding_mode="reflection",
+        align_corners=False,
+    )
+
+
+def _unwarp_fov(prob: Tensor, scale_step: int, reference: Tensor) -> Tensor:
+    if scale_step == 0:
+        return prob
+    h, w = prob.shape[-2:]
+    _, valid = _fov_grid(h, w, -scale_step, prob.device, prob.dtype)
+    return torch.where(valid, _warp_fov(prob, -scale_step), reference)
+
+
 class GeoLISA(nn.Module):
     """Frozen source segmenter plus a small trainable semantic anchor inducer."""
 
@@ -267,6 +311,75 @@ class GeoLISA(nn.Module):
         )
         return logits, geometry, penultimate, semantic_loss
 
+    @torch.no_grad()
+    def predict_probabilities(
+        self,
+        images: Tensor,
+        visual_features: Tensor | None = None,
+        use_text: bool = True,
+        bn_mix: float = 0.0,
+        tta_views: int = 6,
+        tta_temp: float = 32.0,
+    ) -> Tensor:
+        """Predict OD/OC probabilities on the semantic-modulated target image."""
+        if visual_features is None:
+            visual_features = self.extract_visual_features(images)
+        anchor, _ = self.anchor_inducer(
+            visual_features, images.shape[-2:], use_text=use_text
+        )
+        modulated = images + self.epsilon * anchor
+        if tta_views <= 1:
+            logits, _, _ = source_forward(
+                self.segmenter,
+                modulated,
+                dgfa_layer=self.dgfa_layer,
+                bn_mix=bn_mix,
+            )
+            return logits.sigmoid()
+
+        scales = (0, -1, 1)
+        bsz = modulated.shape[0]
+        views: list[Tensor] = []
+        for scale_step in scales:
+            scaled = _warp_fov(modulated, scale_step)
+            views.append(scaled)
+            views.append(scaled.flip(3))
+        num_views = len(views)
+        raw_logits, _, _ = source_forward(
+            self.segmenter,
+            torch.cat(views, dim=0),
+            dgfa_layer=self.dgfa_layer,
+            bn_mix=bn_mix,
+        )
+        _, out_ch, out_h, out_w = raw_logits.shape
+        raw_probs = raw_logits.sigmoid().reshape(
+            num_views, bsz, out_ch, out_h, out_w
+        )
+        probs_f32 = raw_probs.float()
+        hard = (probs_f32 >= 0.5).to(torch.float32)
+        numer = (probs_f32 * hard).sum(dim=(3, 4)) * 2.0
+        denom = probs_f32.sum(dim=(3, 4)) + hard.sum(dim=(3, 4)) + 1e-8
+        view_conf = (numer / denom).mean(dim=-1)  # [V, B]
+
+        p0 = raw_probs[0]
+        p1 = raw_probs[1].flip(3)
+        aligned = [p0, p1]
+        for idx, scale_step in enumerate(scales[1:], start=1):
+            aligned.append(_unwarp_fov(raw_probs[2 * idx], scale_step, p0))
+            aligned.append(
+                _unwarp_fov(raw_probs[2 * idx + 1].flip(3), scale_step, p1)
+            )
+        stacked = torch.stack(aligned, dim=0)  # [V, B, C, H, W]
+        if tta_temp <= 0.0:
+            best = view_conf.argmax(dim=0)
+            batch_idx = torch.arange(bsz, device=stacked.device)
+            return stacked[best, batch_idx]
+        shifted = (view_conf - view_conf.max(dim=0, keepdim=True).values) * min(
+            float(tta_temp), 1e4
+        )
+        weights = torch.softmax(shifted, dim=0).to(dtype=stacked.dtype)
+        return (stacked * weights[:, :, None, None, None]).sum(dim=0)
+
 
 @torch.no_grad()
 def warm_up_prior(
@@ -306,7 +419,7 @@ def count_valid_metrics(values: dict[str, list[float]]) -> dict[str, int]:
 def average_domain_summaries(
     domain_results: dict[str, dict], keys: list[str]
 ) -> tuple[dict[str, float | None], dict[str, int]]:
-    """Macro-average metrics equally across target domains (Table I protocol)."""
+    """Macro-average metrics equally across target domains."""
     averaged: dict[str, float | None] = {}
     valid_domains: dict[str, int] = {}
     for key in keys:
@@ -319,6 +432,49 @@ def average_domain_summaries(
         valid_domains[key] = len(vals)
         averaged[key] = float(np.mean(vals)) if vals else None
     return averaged, valid_domains
+
+
+def average_stream_summaries(
+    domain_results: dict[str, dict], keys: list[str]
+) -> tuple[dict[str, float | None], dict[str, int]]:
+    """Sample-weighted average across the concatenated target stream (Table I)."""
+    averaged: dict[str, float | None] = {}
+    valid_samples: dict[str, int] = {}
+    for key in keys:
+        if key in ("mean_dice", "mean_assd"):
+            continue
+        weighted_sum = 0.0
+        total_count = 0
+        for domain_data in domain_results.values():
+            metrics = domain_data.get("metrics") or {}
+            val = metrics.get(key)
+            if val is None:
+                continue
+            counts = domain_data.get("valid_metric_samples") or {}
+            n = int(counts.get(key, 0))
+            if n > 0:
+                weighted_sum += float(val) * n
+                total_count += n
+        valid_samples[key] = total_count
+        averaged[key] = (
+            float(weighted_sum / total_count) if total_count > 0 else None
+        )
+
+    for mean_key, k1, k2 in (
+        ("mean_dice", "disc_dice", "cup_dice"),
+        ("mean_assd", "disc_assd", "cup_assd"),
+    ):
+        if mean_key not in keys:
+            continue
+        v1, v2 = averaged.get(k1), averaged.get(k2)
+        valid_samples[mean_key] = min(
+            valid_samples.get(k1, 0), valid_samples.get(k2, 0)
+        )
+        if v1 is not None and v2 is not None:
+            averaged[mean_key] = _json_safe_float((v1 + v2) / 2.0)
+        else:
+            averaged[mean_key] = None
+    return averaged, valid_samples
 
 
 def _sha256_file(path: Path) -> str:
@@ -542,18 +698,20 @@ def run(config: argparse.Namespace) -> dict:
 
                 model.eval()
                 with torch.no_grad():
-                    logits, _, _, _ = model(
+                    probs = model.predict_probabilities(
                         images,
                         visual_features=visual_features,
                         use_text=use_text,
                         bn_mix=bn_mix,
+                        tta_views=config.tta_views,
+                        tta_temp=config.tta_temp,
                     )
                 model.train()
 
                 raw_mask = batch.get("mask")
                 if raw_mask is not None:
                     labels = torch.from_numpy(raw_mask).float()
-                    sample_metrics = calculate_metrics(logits.sigmoid().cpu(), labels)
+                    sample_metrics = calculate_metrics(probs.cpu(), labels)
                     for name, value in zip(metric_names, sample_metrics):
                         metrics[name].extend(float(x) for x in value)
 
@@ -602,9 +760,14 @@ def run(config: argparse.Namespace) -> dict:
         round_average, valid_domains = average_domain_summaries(
             round_results, summary_keys
         )
+        stream_average, valid_stream_samples = average_stream_summaries(
+            round_results, summary_keys
+        )
         round_records.append(
             {
                 "round": round_index,
+                "target_stream_average": stream_average,
+                "target_stream_valid_samples": valid_stream_samples,
                 "target_average": round_average,
                 "target_valid_domains": valid_domains,
                 "domains": round_results,
@@ -628,6 +791,8 @@ def run(config: argparse.Namespace) -> dict:
         "lr_decay": config.lr_decay,
         "grad_clip": config.grad_clip,
         "warm_n": config.warm_n,
+        "tta_views": config.tta_views,
+        "tta_temp": config.tta_temp,
         "adam_betas": [config.beta1, config.beta2],
         "weight_decay": config.weight_decay,
         "adaptation_steps_per_sample": config.steps,
@@ -648,6 +813,8 @@ def run(config: argparse.Namespace) -> dict:
             "align_weight": config.align_weight,
             "bn_weight": config.bn_weight,
         },
+        "target_stream_average": final_round["target_stream_average"],
+        "target_stream_valid_samples": final_round["target_stream_valid_samples"],
         "target_average": final_round["target_average"],
         "target_valid_domains": final_round["target_valid_domains"],
         "results": final_round["domains"],
@@ -680,10 +847,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--num-workers", type=int, default=4)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--optimizer", choices=["sgd", "adam"], default="adam")
-    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--lr", type=float, default=5e-5)
     parser.add_argument("--lr-decay", choices=["sqrt", "none"], default="sqrt")
     parser.add_argument("--grad-clip", type=float, default=1.0)
-    parser.add_argument("--warm-n", type=float, default=5.0)
+    parser.add_argument("--warm-n", type=float, default=125.0)
+    parser.add_argument("--tta-views", type=int, choices=[1, 6], default=6)
+    parser.add_argument("--tta-temp", type=float, default=32.0)
     parser.add_argument("--beta1", type=float, default=0.9)
     parser.add_argument("--beta2", type=float, default=0.99)
     parser.add_argument("--momentum", type=float, default=0.9)
@@ -745,8 +914,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--lr must be > 0")
     if args.grad_clip < 0:
         parser.error("--grad-clip must be >= 0")
-    if args.warm_n < 0:
-        parser.error("--warm-n must be >= 0")
+    if args.warm_n < 0 or not math.isfinite(args.warm_n):
+        parser.error("--warm-n must be finite and >= 0")
+    if args.tta_temp < 0 or not math.isfinite(args.tta_temp):
+        parser.error("--tta-temp must be finite and >= 0")
     if not (0.0 < args.gamma < 1.0):
         parser.error("--gamma must lie strictly between 0 and 1")
     if args.eta <= 0:
