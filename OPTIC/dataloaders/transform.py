@@ -19,16 +19,13 @@ def get_train_transform(patch_size=(512, 512)):
             border_mode_seg='constant', border_cval_seg=0,
             order_seg=0, order_data=3,
             random_crop=True,
+            data_key='data', label_key='mask',
             p_el_per_sample=0.1, p_rot_per_sample=0.1, p_scale_per_sample=0.1
         )
     )
-    tr_transforms.append(MirrorTransform(axes=(0, 1)))
+    tr_transforms.append(MirrorTransform(axes=(0, 1), data_key='data', label_key='mask'))
     tr_transforms.append(BrightnessMultiplicativeTransform((0.7, 1.5), per_channel=True, p_per_sample=0.15))
-    # tr_transforms.append(ContrastAugmentationTransform((0.75, 1.25), per_channel=True, p_per_sample=0.15))
-    # tr_transforms.append(GammaTransform(gamma_range=(0.5, 2), invert_image=True, per_channel=True, p_per_sample=0.15))
     tr_transforms.append(GaussianNoiseTransform(noise_variance=(0, 0.05), p_per_sample=0.15))
-    # tr_transforms.append(GaussianBlurTransform(blur_sigma=(0.5, 1.5), different_sigma_per_channel=True,
-    #                                            p_per_channel=0.5, p_per_sample=0.15))
     tr_transforms = Compose(tr_transforms)
     return tr_transforms
 
@@ -39,7 +36,7 @@ def collate_fn_w_transform(batch):
     label = np.stack(label, 0)
     name = np.stack(name, 0)
     data_dict = {'data': image, 'mask': label, 'name': name}
-    tr_transforms = get_train_transform()
+    tr_transforms = get_train_transform(patch_size=image.shape[-2:])
     data_dict = tr_transforms(**data_dict)
     data_dict['mask'] = to_one_hot_list(data_dict['mask'])
     return data_dict
@@ -48,19 +45,20 @@ def collate_fn_w_transform(batch):
 def collate_fn_wo_transform(batch):
     image, label, name = zip(*batch)
     image = np.stack(image, 0)
-    label = np.stack(label, 0)
     name = np.stack(name, 0)
-    data_dict = {'data': image, 'mask': label, 'name': name}
-    data_dict['mask'] = to_one_hot_list(data_dict['mask'])
-    return data_dict
+    if any(item is None for item in label):
+        mask = None
+    else:
+        mask = to_one_hot_list(np.stack(label, 0))
+    return {'data': image, 'mask': mask, 'name': name}
 
 
 def to_one_hot_list(mask_list):
-    list = []
+    items = []
     for i in range(mask_list.shape[0]):
         mask = to_one_hot(mask_list[i].squeeze(0))
-        list.append(mask)
-    return np.stack(list, 0)
+        items.append(mask)
+    return np.stack(items, 0)
 
 
 def to_one_hot(pre_mask, classes=2):

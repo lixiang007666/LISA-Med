@@ -1,4 +1,5 @@
 #!/usr/bin/env python
+"""Legacy offline pseudo-label prototype (unused by canonical GeoLISA in OPTIC/lisa.py)."""
 
 import argparse
 import os

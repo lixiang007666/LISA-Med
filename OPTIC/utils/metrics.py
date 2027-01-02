@@ -416,20 +416,23 @@ def dice_compute(test, reference):
     return disc_dices, cup_dices
 
 
-def asd_compute(test, reference):
+def assd_compute(test, reference):
     batch_size = reference.shape[0]
-    disc_asds, cup_asds = [], []
+    disc_assds, cup_assds = [], []
 
     for batch in range(batch_size):
-        disc_asd = avg_surface_distance_symmetric(
+        disc_assd = avg_surface_distance_symmetric(
             test=test[batch][0], reference=reference[batch][0]
         )
-        cup_asd = avg_surface_distance_symmetric(
+        cup_assd = avg_surface_distance_symmetric(
             test=test[batch][1], reference=reference[batch][1]
         )
-        disc_asds.append(disc_asd)
-        cup_asds.append(cup_asd)
-    return disc_asds, cup_asds
+        disc_assds.append(disc_assd)
+        cup_assds.append(cup_assd)
+    return disc_assds, cup_assds
+
+
+asd_compute = assd_compute
 
 
 def hd_compute(test, reference):

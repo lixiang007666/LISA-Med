@@ -12,12 +12,14 @@ set -euo pipefail
 : "${GEOLISA_ENV:?Set GEOLISA_ENV to the conda environment path}"
 : "${FUNDUS_ROOT:?Set FUNDUS_ROOT to the extracted Fundus directory}"
 
+SOURCE_DATASET="${SOURCE_DATASET:-RIM_ONE_r3}"
+
 mkdir -p "${GEOLISA_ROOT}/logs"
 cd "${GEOLISA_ROOT}/OPTIC"
 "${GEOLISA_ENV}/bin/python" train_source.py \
   --dataset-root "${FUNDUS_ROOT}" \
-  --source-dataset RIM_ONE_r3 \
+  --source-dataset "${SOURCE_DATASET}" \
   --path-save-model "${GEOLISA_ROOT}/models" \
   --path-save-log "${GEOLISA_ROOT}/logs" \
   --num-epochs "${SOURCE_EPOCHS:-200}" \
-  --batch-size 8 --num-workers 8 --device cuda:0
+  --batch-size 8 --num-workers 8 --device "${DEVICE:-cuda:0}"

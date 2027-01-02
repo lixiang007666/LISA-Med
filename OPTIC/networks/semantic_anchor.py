@@ -10,12 +10,12 @@ from torch import Tensor, nn
 
 
 class NormActDepthwiseConv(nn.Module):
-    """NORM-ACT-CONV block with a depthwise-separable convolution."""
+    """NORM-ACT-CONV block with BatchNorm, GELU, and depthwise-separable conv."""
 
     def __init__(self, in_channels: int, out_channels: int) -> None:
         super().__init__()
         self.block = nn.Sequential(
-            nn.BatchNorm2d(in_channels),
+            nn.BatchNorm2d(in_channels, track_running_stats=False),
             nn.GELU(),
             nn.Conv2d(in_channels, in_channels, 3, padding=1, groups=in_channels),
             nn.Conv2d(in_channels, out_channels, 1),
@@ -28,33 +28,66 @@ class NormActDepthwiseConv(nn.Module):
 class SemanticAnchorInducer(nn.Module):
     """Expand BioMedCLIP semantics and frozen visual features into an anchor.
 
-    The visual feature may come from SAM (paper mode) or from the frozen source
-    encoder (lightweight debug mode).  Only this small module is trainable.
+    Follows Eqs. (2)--(5) of the paper:
+    - A frozen linear projection of global SAM features supplies the initial
+      image-dependent values of the learnable inducing vectors ``phi_t``.
+    - The cosine alignment objective ``L_p`` (Eq. 3) updates only the paired
+      inducing vector row ``phi_t^{(i)}``, with zero gradient to the decoder or
+      unpaired rows.
+    - ``D_{phi_d}`` projects the fused semantic-inducing representation onto a
+      non-constant coarse spatial grid and expands it via four [BN-GELU-DSC]
+      blocks followed by one [BN-GELU-Conv] output block (~0.06M trainable
+      parameters).
     """
 
     def __init__(
         self,
         text_embeddings: Tensor,
         visual_dim: int,
-        hidden_dim: int = 24,
+        hidden_dim: int = 26,
+        grid_size: int = 2,
     ) -> None:
         super().__init__()
-        if text_embeddings.ndim != 2 or text_embeddings.shape[1] != 512:
-            raise ValueError("text embeddings must have shape [num_prompts, 512]")
+        if (
+            text_embeddings.ndim != 2
+            or text_embeddings.shape[0] < 1
+            or text_embeddings.shape[1] != 512
+        ):
+            raise ValueError(
+                "text embeddings must have shape [num_prompts >= 1, 512]"
+            )
+        if not torch.isfinite(text_embeddings).all():
+            raise ValueError("text embeddings must contain only finite values")
+        norms = torch.linalg.vector_norm(text_embeddings.float(), dim=-1)
+        if torch.any(norms <= 1e-8):
+            raise ValueError("text embeddings must have non-zero norm per prompt")
         self.register_buffer(
             "text_embeddings", F.normalize(text_embeddings.float(), dim=-1)
         )
-        self.visual_projector = nn.Sequential(
-            nn.Linear(visual_dim, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, 512),
+        self.hidden_dim = hidden_dim
+        self.grid_size = grid_size
+
+        # Fixed linear projection of frozen global visual features supplying
+        # the initial values of the learnable inducing vectors (Section III-B).
+        self.visual_projector = nn.Linear(visual_dim, 512, bias=False)
+        generator = torch.Generator().manual_seed(0)
+        proj_init = torch.randn(512, visual_dim, generator=generator)
+        proj_init, _ = torch.linalg.qr(proj_init, mode="reduced")
+        with torch.no_grad():
+            if proj_init.shape == (512, visual_dim):
+                self.visual_projector.weight.copy_(proj_init)
+            else:
+                self.visual_projector.weight.copy_(proj_init.T[:512, :visual_dim])
+        self.visual_projector.weight.requires_grad_(False)
+
+        # Persistent learnable inducing vectors phi_t in R^{K x 512}, carried
+        # across domains and rounds during continual adaptation.
+        self.inducing_vectors = nn.Parameter(
+            torch.zeros(text_embeddings.shape[0], 512)
         )
-        # The paper uses five inducing vectors.  A shared visual projection and
-        # small learned offsets keep the trainable module close to 0.06M params.
-        self.prompt_offsets = nn.Parameter(torch.zeros(text_embeddings.shape[0], 512))
-        self.to_seed = nn.Linear(512, hidden_dim)
-        self.spatial_seed = nn.Parameter(torch.zeros(1, hidden_dim, 32, 32))
-        # Four NORM-ACT-DSC blocks followed by the paper's standard output conv.
+        self.to_seed = nn.Linear(512, hidden_dim * grid_size * grid_size)
+
+        # Four [BN-GELU-DSC] blocks followed by the standard output conv block.
         channels = [hidden_dim, 32, 24, 16, 8]
         self.blocks = nn.ModuleList(
             [
@@ -63,22 +96,54 @@ class SemanticAnchorInducer(nn.Module):
             ]
         )
         self.output = nn.Sequential(
-            nn.BatchNorm2d(channels[-1]),
+            nn.BatchNorm2d(channels[-1], track_running_stats=False),
             nn.GELU(),
             nn.Conv2d(channels[-1], 3, 3, padding=1),
             nn.Tanh(),
         )
+        # Near-zero initial output conv keeps the initial anchor close to zero
+        # on the first frame while preserving non-zero backward gradients.
+        out_gen = torch.Generator().manual_seed(1432)
+        init_weight = torch.empty_like(self.output[2].weight).normal_(
+            mean=0.0, std=1e-3, generator=out_gen
+        )
+        with torch.no_grad():
+            self.output[2].weight.copy_(init_weight)
+            self.output[2].bias.zero_()
 
-    def forward(self, visual_features: Tensor, output_size: tuple[int, int]):
+    @property
+    def prompt_offsets(self) -> nn.Parameter:
+        return self.inducing_vectors
+
+    def forward(
+        self,
+        visual_features: Tensor,
+        output_size: tuple[int, int],
+        use_text: bool = True,
+    ) -> tuple[Tensor, Tensor]:
         pooled = visual_features.mean(dim=(-2, -1))
-        shared = self.visual_projector(pooled).unsqueeze(1)
-        inducing = F.normalize(shared + self.prompt_offsets.unsqueeze(0), dim=-1)
-        semantic = self.text_embeddings.unsqueeze(0).expand_as(inducing)
-        alignment_loss = (1.0 - (inducing * semantic).sum(dim=-1)).mean()
+        with torch.no_grad():
+            initial = F.normalize(self.visual_projector(pooled), dim=-1)
+        inducing = initial.unsqueeze(1) + self.inducing_vectors.unsqueeze(0)
 
-        fused = F.normalize(inducing + semantic, dim=-1).mean(dim=1)
-        seed = self.to_seed(fused).unsqueeze(-1).unsqueeze(-1)
-        x = seed + self.spatial_seed
+        if use_text:
+            semantic = self.text_embeddings.unsqueeze(0).expand_as(inducing)
+            # Eq. (3): cosine distance averaged over K prompts; updates only phi_t.
+            cos_sim = F.cosine_similarity(inducing, semantic, dim=-1, eps=1e-8)
+            alignment_loss = (1.0 - cos_sim).mean()
+            fused = F.normalize(
+                F.normalize(inducing, dim=-1) + semantic, dim=-1
+            ).mean(dim=1)
+        else:
+            alignment_loss = inducing.new_zeros(())
+            fused = F.normalize(inducing, dim=-1).mean(dim=1)
+
+        seed = self.to_seed(fused).reshape(
+            -1, self.hidden_dim, self.grid_size, self.grid_size
+        )
+        x = F.interpolate(
+            seed, size=(32, 32), mode="bilinear", align_corners=False
+        )
         for block in self.blocks:
             x = F.interpolate(x, scale_factor=2.0, mode="bilinear", align_corners=False)
             x = block(x)

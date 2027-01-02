@@ -1,3 +1,5 @@
+"""Legacy LLaVA captioning prototype (canonical BioMedCLIP prompts: OPTIC/tools/cache_biomedclip_text.py)."""
+
 import json
 import requests
 import os

@@ -1,3 +1,5 @@
+"""Legacy BLACKVIP/AdaBN prototype (unused by canonical GeoLISA in OPTIC/lisa.py)."""
+
 from torch import nn
 import torch
 import torch.nn.functional as F

@@ -114,9 +114,9 @@ tifffile==2024.12.12
 timm==0.6.13
 toml==0.10.2
 tomli==2.2.1
-torch==2.5.1
+torch==2.4.0
 torchnet==0.0.4
-torchvision==0.20.1
+torchvision==0.19.0
 tornado @ file:///home/conda/feedstock_root/build_artifacts/tornado_1648827254365/work
 tqdm==4.65.2
 traceback2==1.4.0

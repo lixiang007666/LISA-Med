@@ -1,3 +1,5 @@
+"""Legacy SAM-LoRA prototype (unused by canonical GeoLISA in OPTIC/lisa.py)."""
+
 import math
 
 import torch

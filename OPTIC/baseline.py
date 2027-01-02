@@ -1,3 +1,5 @@
+"""Legacy AdaBN TTA baseline utility (canonical GeoLISA runner: OPTIC/lisa.py)."""
+
 import os
 import torch
 import numpy as np
@@ -105,7 +107,7 @@ class LISA:
 
 
     def run(self):
-        metric_dict = ['Disc_Dice', 'Disc_ASD', 'Cup_Dice', 'Cup_ASD']
+        metric_dict = ['Disc_Dice', 'Disc_ASSD', 'Cup_Dice', 'Cup_ASSD']
 
         # Valid on Target
         metrics_test = [[], [], [], []]

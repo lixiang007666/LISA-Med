@@ -1,13 +1,26 @@
 import torch
 import torch.nn.functional as F
 
-from utils_grad import (
-    find_alexnet_layer,
-    find_vgg_layer,
-    find_resnet_layer,
-    find_densenet_layer,
-    find_squeezenet_layer,
-)
+try:
+    from utils_grad import (
+        find_alexnet_layer,
+        find_vgg_layer,
+        find_resnet_layer,
+        find_densenet_layer,
+        find_squeezenet_layer,
+    )
+except ImportError:
+    def _resolve_submodule(arch, layer_name):
+        target = arch
+        for part in layer_name.split("."):
+            target = target[int(part)] if part.isdigit() else getattr(target, part)
+        return target
+
+    find_alexnet_layer = _resolve_submodule
+    find_vgg_layer = _resolve_submodule
+    find_resnet_layer = _resolve_submodule
+    find_densenet_layer = _resolve_submodule
+    find_squeezenet_layer = _resolve_submodule
 
 
 class GradCAM(object):
@@ -65,7 +78,7 @@ class GradCAM(object):
             target_layer = find_squeezenet_layer(self.model_arch, layer_name)
 
         target_layer.register_forward_hook(forward_hook)
-        target_layer.register_backward_hook(backward_hook)
+        target_layer.register_full_backward_hook(backward_hook)
 
         if verbose:
             try:
@@ -118,13 +131,13 @@ class GradCAM(object):
 
         saliency_map = (weights * activations).sum(1, keepdim=True)
         saliency_map = F.relu(saliency_map)
-        saliency_map = F.upsample(
+        saliency_map = F.interpolate(
             saliency_map, size=(h, w), mode="bilinear", align_corners=False
         )
         saliency_map_min, saliency_map_max = saliency_map.min(), saliency_map.max()
         saliency_map = (
             (saliency_map - saliency_map_min)
-            .div(saliency_map_max - saliency_map_min)
+            .div((saliency_map_max - saliency_map_min).clamp_min(1e-7))
             .data
         )
 
@@ -216,13 +229,13 @@ class GradCAMpp(GradCAM):
 
         saliency_map = (weights * activations).sum(1, keepdim=True)
         saliency_map = F.relu(saliency_map)
-        saliency_map = F.upsample(
-            saliency_map, size=(512, 512), mode="bilinear", align_corners=False
+        saliency_map = F.interpolate(
+            saliency_map, size=(h, w), mode="bilinear", align_corners=False
         )
         saliency_map_min, saliency_map_max = saliency_map.min(), saliency_map.max()
         saliency_map = (
             (saliency_map - saliency_map_min)
-            .div(saliency_map_max - saliency_map_min)
+            .div((saliency_map_max - saliency_map_min).clamp_min(1e-7))
             .data
         )
 
